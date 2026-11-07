@@ -1,0 +1,13 @@
+-r requirements.lock.txt
+pywebview==6.2.1
+pyinstaller==6.22.3
+pyinstaller-hooks-contrib==2026.9
+pythonnet==3.2.1
+clr_loader==0.3.1
+cffi==2.1.1
+pycparser==3.12
+proxy_tools==0.1.0
+bottle==0.13.4
+altgraph==0.17.5
+pefile==2024.8.26
+pywin32-ctypes==0.2.3
