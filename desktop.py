@@ -21,8 +21,8 @@ from filelock import FileLock, Timeout
 from backend.app.runtime import APP_ROOT, ASSET_ROOT
 
 
-TITLE = "砚台 · AI 作文评阅 · 小二"
-APP_USER_MODEL_ID = "Yantai.EssayStudio"
+TITLE = "砚台 · AI 作文评阅 V1.1 · 小二"
+APP_USER_MODEL_ID = "Yantai.EssayStudio.V1.1"
 LOG_NAME = "desktop.log"
 LOG_FILE: Path | None = None
 
@@ -112,11 +112,10 @@ def show_error(message: str) -> None:
 
 
 class DesktopBridge:
-    def __init__(self, url: str, token: str, test_folder: Path | None = None):
+    def __init__(self, url: str, token: str):
         self._url = url
         self._token = token
         self._window = None
-        self._test_folder = test_folder
 
     def _check_origin(self):
         if self._window is None or self._window.get_current_url().rstrip("/") != self._url:
@@ -134,16 +133,13 @@ class DesktopBridge:
         clean_name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", filename).strip(" .")[:100]
         if not clean_name.endswith(suffix):
             clean_name += suffix
-        if self._test_folder is not None:
-            destination = self._test_folder / clean_name
-        else:
-            import webview
-            chosen = self._window.create_file_dialog(webview.FileDialog.SAVE, save_filename=clean_name, file_types=(f"{'Excel 成绩表' if suffix == '.xlsx' else 'ZIP 归档'} (*{suffix})",))
-            if not chosen:
-                return {"cancelled": True}
-            destination = Path(chosen if isinstance(chosen, str) else chosen[0])
-            if destination.suffix.lower() != suffix:
-                destination = destination.with_name(destination.name + suffix)
+        import webview
+        chosen = self._window.create_file_dialog(webview.FileDialog.SAVE, save_filename=clean_name, file_types=(f"{'Excel 成绩表' if suffix == '.xlsx' else 'ZIP 归档'} (*{suffix})",))
+        if not chosen:
+            return {"cancelled": True}
+        destination = Path(chosen if isinstance(chosen, str) else chosen[0])
+        if destination.suffix.lower() != suffix:
+            destination = destination.with_name(destination.name + suffix)
         temporary = None
         try:
             with httpx.stream("GET", self._url + "/api" + path, headers={"Authorization": f"Bearer {self._token}"}, timeout=120, trust_env=False) as response:
@@ -190,65 +186,9 @@ class LocalServer:
         self.socket.close()
 
 
-def smoke_window(window, root: Path, report: Path, url: str):
-    result = {"ok": False, "frozen": bool(getattr(sys, "frozen", False))}
-    try:
-        if not window.events.loaded.wait(40):
-            raise RuntimeError("桌面窗口加载超时")
-        deadline = time.monotonic() + 35
-        while time.monotonic() < deadline:
-            ready = window.evaluate_js("!!document.querySelector('.app-shell') && !!window.pywebview?.api?.download")
-            if ready:
-                break
-            time.sleep(0.2)
-        else:
-            raise RuntimeError("桌面前端或原生桥接未就绪")
-        script = """(async () => {
-          const check = async (path, body) => {
-            const response = await fetch('/api' + path, body === undefined ? {} : {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)});
-            if (!response.ok) throw new Error('API ' + response.status + ' ' + path);
-            return response.json();
-          };
-          const exam = await check('/demo', {});
-          await check('/exams/' + exam.id + '/run', {});
-          let students = [];
-          for (let attempt = 0; attempt < 100; attempt++) {
-            students = await check('/exams/' + exam.id + '/students');
-            if (students.every(student => student.score_locked)) break;
-            await new Promise(resolve => setTimeout(resolve, 100));
-          }
-          const excel = await window.pywebview.api.download('/exams/' + exam.id + '/export.xlsx', 'desktop-smoke.xlsx');
-          const archive = await window.pywebview.api.download('/exams/' + exam.id + '/archive.zip', 'desktop-smoke.zip');
-          window.__desktopSmoke = {count: students.length, locked: students.every(student => student.score_locked), remarks: students.map(student => student.remark), excel, archive, title: document.title, text: document.body.innerText};
-        })().catch(error => { window.__desktopSmoke = {error: String(error)}; });"""
-        window.run_js(script)
-        deadline = time.monotonic() + 35
-        while time.monotonic() < deadline:
-            details = window.evaluate_js("window.__desktopSmoke || null")
-            if details:
-                break
-            time.sleep(0.2)
-        else:
-            raise RuntimeError("桌面流程验收超时")
-        from openpyxl import load_workbook
-        workbook = load_workbook(report.parent / "desktop-smoke.xlsx")
-        headers = [cell.value for cell in workbook.active[1]]
-        result.update(details=details, headers=headers, data_dir=str(root))
-        with httpx.Client(base_url=url, trust_env=False) as client:
-            result["unauthorized_status"] = client.get("/api/exams").status_code
-        result["ok"] = details.get("count") == 6 and details.get("locked") is True and details.get("excel", {}).get("saved") and details.get("archive", {}).get("saved") and headers == ["编号", "姓名", "得分", "备注"] and result["unauthorized_status"] == 401
-    except Exception as error:
-        logging.exception("Desktop verification failed")
-        result["error"] = str(error)
-    finally:
-        report.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
-        window.destroy()
-
-
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--data-dir", type=Path)
-    parser.add_argument("--smoke-test", type=Path)
     arguments = parser.parse_args()
     load_dotenv(APP_ROOT / ".env")
     set_app_user_model_id()
@@ -285,38 +225,24 @@ def main():
         server = LocalServer(root, token)
         server.start()
         import webview
-        report = arguments.smoke_test.resolve() if arguments.smoke_test else None
-        if report:
-            report.parent.mkdir(parents=True, exist_ok=True)
-        bridge = DesktopBridge(server.url, token, report.parent if report else None)
-        window = webview.create_window(TITLE, server.url, js_api=bridge, width=1440, height=960, min_size=(900, 650), background_color="#f6f7f9", hidden=bool(report))
+        bridge = DesktopBridge(server.url, token)
+        window = webview.create_window(TITLE, server.url, js_api=bridge, width=1440, height=960, min_size=(900, 650), background_color="#f6f7f9")
         bridge._window = window
         webview.settings["ALLOW_FILE_URLS"] = False
         webview.settings["ALLOW_DOWNLOADS"] = False
         def closing():
-            if not report and server.server.started:
+            if server.server.started:
                 active = server.server.config.app.state.manager.busy()
                 if active and not window.create_confirmation_dialog("退出砚台", "仍有作文正在评阅。退出将取消未完成任务，已生成的分数会保留并锁定。确定退出吗？"):
                     return False
             return True
         window.events.closing += closing
-        options = {"gui": "edgechromium", "user_agent": "Mozilla/5.0 YantaiDesktop/1.0", "private_mode": True, "storage_path": str(root / "webview"), "localization": {"global.quitConfirmation": "确定退出砚台？", "global.ok": "确定", "global.cancel": "取消", "global.saveFile": "保存文件"}}
-        if report:
-            webview.start(smoke_window, (window, root, report, server.url), **options)
-        else:
-            webview.start(**options)
+        options = {"gui": "edgechromium", "user_agent": "Mozilla/5.0 YantaiDesktop/1.1", "private_mode": True, "storage_path": str(root / "webview"), "localization": {"global.quitConfirmation": "确定退出砚台？", "global.ok": "确定", "global.cancel": "取消", "global.saveFile": "保存文件"}}
+        webview.start(**options)
     except Exception as error:
         logging.exception("Desktop startup failed")
-        message = describe_failure(error)
-        if arguments.smoke_test:
-            try:
-                arguments.smoke_test.parent.mkdir(parents=True, exist_ok=True)
-                arguments.smoke_test.write_text(json.dumps({"ok": False, "error": str(error), "message": message, "log": str(LOG_FILE) if LOG_FILE else None}, ensure_ascii=False), encoding="utf-8")
-            except OSError:
-                pass
-        else:
-            fallback = (APP_ROOT / "data" if root is None else root) / LOG_NAME
-            show_error(f"{message}\n\n详细日志：{LOG_FILE or fallback}")
+        fallback = (APP_ROOT / "data" if root is None else root) / LOG_NAME
+        show_error(f"{describe_failure(error)}\n\n详细日志：{LOG_FILE or fallback}")
     finally:
         if server:
             server.stop()

@@ -17,12 +17,27 @@ from backend.app.store import ScoreLockedError, Store
 from backend.app.providers import ChatCompletionsProvider, GradeResult, ProviderError, parse_grade
 
 
+ORIGINAL_COMPLETE = ChatCompletionsProvider.complete
+
+
 @pytest.fixture
 def client(tmp_path, monkeypatch):
     monkeypatch.delenv("APP_ACCESS_TOKEN", raising=False)
     monkeypatch.delenv("GRADING_API_KEY", raising=False)
     monkeypatch.delenv("OCR_API_KEY", raising=False)
+    async def fake_complete(self, kind, messages, max_tokens, json_output=False):
+        await asyncio.sleep(0.06)
+        if kind == "grading":
+            if max_tokens == 1024:
+                return starting_decision(52)
+            return grading_json(overall_band=2)
+        return json.dumps({"text": "测试转录原文。" * 100, "illegible": False, "missing_pages": False}, ensure_ascii=False) if json_output else "测试材料转录"
+    monkeypatch.setattr(ChatCompletionsProvider, "complete", fake_complete)
     with TestClient(create_app(tmp_path)) as connection:
+        config = SettingsInput().model_dump()
+        for kind in ("grading", "ocr"):
+            config[kind]["api_key"] = "test-key"
+        connection.put("/api/settings", json=config)
         yield connection
 
 
@@ -43,6 +58,14 @@ def upload(client, exam, number="001", name="张三"):
     assert response.status_code == 201, response.text
     return response.json()
 
+
+
+def seed_exam(client):
+    exam = new_exam(client)
+    for index in range(6):
+        student = upload(client, exam, number=str(index), name="测试考生" + str(index))
+        client.put(f"/api/students/{student['id']}/text", json={"text": "测试作文" + str(index) + "探索与成长。" * 100})
+    return exam
 
 def wait_jobs(client, exam_id):
     deadline = time.monotonic() + 8
@@ -65,13 +88,13 @@ def test_image_ocr_auto_score_export_and_archive(client):
     saved = json.loads((folder / "score.json").read_text("utf-8"))
     assert type(saved["score"]) is int and 0 <= saved["score"] <= 60
     assert saved["remark"] == "-" and saved["score_locked"] is True
-    assert saved["mode"] == "demo"
-    assert "演示" in (folder / "essay.txt").read_text("utf-8")
+    assert saved["mode"] == "live"
+    assert "测试转录" in (folder / "essay.txt").read_text("utf-8")
     assert len(list((folder / "attempts").glob("*.json"))) >= 3
     workbook = load_workbook(io.BytesIO(client.get(f"/api/exams/{exam['id']}/export.xlsx").content))
     assert workbook.sheetnames == ["作文成绩"]
-    assert [cell.value for cell in workbook.active[1]] == ["编号", "姓名", "得分", "备注"]
-    assert workbook.active.max_column == 4
+    assert [cell.value for cell in workbook.active[1]][:4] == ["编号", "姓名", "得分", "备注"]
+    assert workbook.active.max_column == 9
     assert workbook.active["A2"].value == "001"
     assert workbook.active["C2"].value == saved["score"]
     assert workbook.active["D2"].value == "-"
@@ -102,12 +125,12 @@ def test_corrupt_upload_and_duplicate_candidate(client):
 
 
 def test_scored_students_and_exam_criteria_are_permanently_locked(client):
-    exam = client.post("/api/demo").json()
+    exam = seed_exam(client)
     client.post(f"/api/exams/{exam['id']}/run", json={})
     wait_jobs(client, exam["id"])
     before = client.get(f"/api/exams/{exam['id']}/students").json()
     payload = {key: exam[key] for key in ("title", "subject", "max_score", "topic", "reference", "rubric", "require_review")}
-    payload["max_score"] = 50
+    payload["topic"] = "改变评分题目"
     assert client.put(f"/api/exams/{exam['id']}", json=payload).status_code == 409
     for action in ("ocr", "grade", "pipeline"):
         assert client.post(f"/api/exams/{exam['id']}/run", json={"action": action, "force": True}).status_code == 400
@@ -136,8 +159,11 @@ def test_new_students_do_not_trigger_old_students_again(client):
     assert len(client.get(f"/api/exams/{exam['id']}/jobs").json()) == 2
 
 
-def test_cancel_and_duplicate_requests(client):
-    exam = client.post("/api/demo").json()
+def test_cancel_and_duplicate_requests(client, monkeypatch):
+    async def blocked_grade(self, text, exam, illegible=False, *, unreviewed_ocr=False):
+        await asyncio.sleep(30)
+    monkeypatch.setattr(ChatCompletionsProvider, "grade", blocked_grade)
+    exam = seed_exam(client)
     assert client.post(f"/api/exams/{exam['id']}/run", json={}).status_code == 202
     assert client.post(f"/api/exams/{exam['id']}/run", json={}).status_code == 400
     assert client.put("/api/settings", json=SettingsInput().model_dump()).status_code == 409
@@ -180,9 +206,28 @@ def test_token_auth_and_cross_site_protection(tmp_path, monkeypatch):
         assert client.post("/api/demo", headers={"Origin": "https://untrusted.invalid"}).status_code == 403
 
 
-def grading_json(score=52, remark="-", language_unclear=False, punctuation_errors=0):
-    return json.dumps({"score": score, "remark": remark, "language_unclear": language_unclear, "punctuation_errors": punctuation_errors}, ensure_ascii=False)
+def band_decision(band, score):
+    return json.dumps({"overall_band": band, "base_score": score, "reason": "分层论证，前后呼应。"}, ensure_ascii=False)
 
+
+def starting_decision(base):
+    reply = {"eligible": base >= 48, "reason": "根据本文的审题和论证表现判定。"}
+    if base >= 48:
+        reply["bonus"] = base - 48
+    else:
+        reply["below_score"] = base
+    return json.dumps(reply, ensure_ascii=False)
+
+
+def grading_json(score=52, remark="-", language_unclear=False, punctuation_errors=0, *, overall_band=None):
+    numeric = score if type(score) in (int, float) else 52
+    content = min(20, max(0, numeric))
+    expression = min(20, max(0, numeric - content))
+    development = numeric - content - expression
+    reply = {"score": score, "content": content, "expression": expression, "development": development, "evidence": {"content": "内容证据", "expression": "表达证据", "development": "发展证据"}, "deductions": [], "remark": remark, "language_unclear": language_unclear, "punctuation_errors": punctuation_errors}
+    if overall_band is not None:
+        reply.update(overall_band=overall_band, base_score=content + expression + development)
+    return json.dumps(reply, ensure_ascii=False)
 
 @pytest.mark.parametrize("content", ["52", "", "NaN", '{"score":52}', '```json\n{}\n```', grading_json(61), grading_json(-1), grading_json(52.5), grading_json(True), grading_json("52"), grading_json(remark="优秀"), grading_json(punctuation_errors=-1), grading_json(language_unclear="false")])
 def test_invalid_results_never_silently_coerced(content):
@@ -230,20 +275,20 @@ def test_provider_rejects_truncated_output():
 
 
 def test_concurrency_is_bounded_and_contexts_are_independent(client, monkeypatch):
-    exam = client.post("/api/demo").json()
+    exam = seed_exam(client)
     config = SettingsInput(concurrency=2)
     client.put("/api/settings", json=config.model_dump())
     in_flight = 0
     peak = 0
     seen = []
-    async def fake_grade(self, text, rubric, illegible=False):
+    async def fake_grade(self, text, rubric, illegible=False, *, unreviewed_ocr=False):
         nonlocal in_flight, peak
         in_flight += 1
         peak = max(peak, in_flight)
         seen.append(text)
         await asyncio.sleep(0.08)
         in_flight -= 1
-        return GradeResult(score=48, remark="-", language_unclear=False, punctuation_errors=0)
+        return parse_grade(grading_json(48), 60)
     monkeypatch.setattr(ChatCompletionsProvider, "grade", fake_grade)
     client.post(f"/api/exams/{exam['id']}/run", json={})
     wait_jobs(client, exam["id"])
@@ -277,24 +322,30 @@ def test_material_images_are_archived_and_do_not_overwrite_teacher_draft(client)
     exam = new_exam(client)
     result = client.post(f"/api/exams/{exam['id']}/materials", data={"kind": "reference"}, files=[picture()])
     assert result.status_code == 200
-    assert "演示" in result.json()["text"]
+    assert "测试材料" in result.json()["text"]
     stored = client.get(f"/api/exams/{exam['id']}").json()
     assert stored["reference"] == ""
     assert len(stored["materials"]) == 1
 
 
 def test_live_mode_rejects_demo_transcripts_and_missing_keys(client):
-    exam = client.post("/api/demo").json()
-    config = SettingsInput(mode="live").model_dump()
-    client.put("/api/settings", json=config)
+    assert client.post("/api/demo").status_code in (404, 405)
+    assert client.put("/api/settings", json={**SettingsInput().model_dump(), "mode": "demo"}).status_code == 422
+    exam = new_exam(client)
+    student = upload(client, exam)
+    store = client.app.state.store
+    store.save("students", dict(student, text="旧版演示文本", text_source="demo"))
     result = client.post(f"/api/exams/{exam['id']}/run", json={})
-    assert result.status_code == 400
-    assert "演示文本" in result.json()["detail"]
+    assert result.status_code == 400 and "演示文本" in result.json()["detail"]
+    assert client.put(f"/api/students/{student['id']}/text", json={"text": "旧版演示文本"}).status_code == 409
+    config = SettingsInput().model_dump()
+    for kind in ("grading", "ocr"):
+        config[kind]["clear_key"] = True
+    client.put("/api/settings", json=config)
     other = new_exam(client)
     upload(client, other)
     result = client.post(f"/api/exams/{other['id']}/run", json={})
     assert result.status_code == 400 and "API Key" in result.json()["detail"]
-
 
 def test_auto_pipeline_when_teacher_disables_review(client):
     exam = new_exam(client, require_review=False)
@@ -308,43 +359,53 @@ def test_live_vision_and_grading_use_separate_requests(client, monkeypatch):
     async def fake_post(self, url, **arguments):
         captured.append((url, arguments))
         content = arguments["json"]["messages"][1]["content"]
-        result = json.dumps({"text": "在探索中成长\n我们应当通过行动与思考寻找答案。", "illegible": True}, ensure_ascii=False) if isinstance(content, list) else grading_json(53)
+        if isinstance(content, list):
+            reply = {"text": "逐页识别。" * 100, "illegible": False, "missing_pages": False}
+        elif arguments["json"]["max_tokens"] == 1024:
+            reply = json.loads(starting_decision(53))
+        else:
+            reply = json.loads(grading_json(53, overall_band=2))
+        result = json.dumps({"type": "json_object", **reply}, ensure_ascii=False)
         return httpx.Response(200, json={"choices": [{"message": {"content": result}, "finish_reason": "stop"}]})
+    monkeypatch.setattr(ChatCompletionsProvider, "complete", ORIGINAL_COMPLETE)
     monkeypatch.setattr(httpx.AsyncClient, "post", fake_post)
-    config = SettingsInput(mode="live").model_dump()
+    config = SettingsInput().model_dump()
     config["grading"].update(api_key="grading-test-key", base_url="https://grading.example/v1", provider="compatible")
     config["ocr"].update(api_key="ocr-test-key", base_url="https://vision.example/v1", provider="compatible")
     client.put("/api/settings", json=config)
-    exam = new_exam(client, require_review=False)
+    exam = new_exam(client)
     student = client.post(f"/api/exams/{exam['id']}/students", data={"name": "张三", "student_no": "001"}, files=[picture("page1.png"), picture("page2.png")]).json()
     client.post(f"/api/exams/{exam['id']}/run", json={})
     assert wait_jobs(client, exam["id"])[0]["status"] == "scored"
-    assert len(captured) == 2
-    assert captured[0][0] == "https://vision.example/v1/chat/completions"
-    assert captured[1][0] == "https://grading.example/v1/chat/completions"
-    vision_content = captured[0][1]["json"]["messages"][1]["content"]
-    assert len([part for part in vision_content if part["type"] == "image_url"]) == 2
-    assert all(part["image_url"]["url"].startswith("data:image/jpeg;base64,") for part in vision_content if part["type"] == "image_url")
-    assert "张三" not in json.dumps(captured[1][1]["json"], ensure_ascii=False)
+    assert len(captured) == 4
+    assert [request["json"]["temperature"] for _, request in captured] == [0, 0, 0.2, 0.2]
+    assert captured[0][0] == captured[1][0] == "https://vision.example/v1/chat/completions"
+    assert captured[2][0] == captured[3][0] == "https://grading.example/v1/chat/completions"
+    for _, request in captured[:2]:
+        images = [part for part in request["json"]["messages"][1]["content"] if part["type"] == "image_url"]
+        assert len(images) == 1
+        assert images[0]["image_url"]["url"].startswith("data:image/jpeg;base64,")
+    assert "张三" not in json.dumps(captured[2:], ensure_ascii=False)
+    prompt = captured[3][1]["json"]["messages"][0]["content"]
+    assert '"score":48' not in prompt
+    assert [request["json"]["max_tokens"] for _, request in captured[2:]] == [1024, 4096]
     saved = client.app.state.store.get("students", student["id"])
     assert saved["score"] == 53 and saved["mode"] == "live" and saved["text_source"] == "live"
-    assert saved["remark"] == "建议人工复核"
-    workbook = load_workbook(io.BytesIO(client.get(f"/api/exams/{exam['id']}/export.xlsx").content))
-    assert workbook.active["D2"].value == "建议人工复核"
-
+    assert saved["grading_details"]["overall_band"] == 2 and saved["grading_details"]["base_score"] == 53
+    assert len(saved["ocr_pages"]) == 2 and saved["grading_details"]["score"] == 53
 
 def test_invalid_live_score_is_failed_without_fabrication(client, monkeypatch):
-    async def fake_grade(self, text, exam, illegible=False):
+    async def fake_grade(self, text, exam, illegible=False, *, unreviewed_ocr=False):
         return parse_grade("52分，因为……", exam["max_score"])
     monkeypatch.setattr(ChatCompletionsProvider, "grade", fake_grade)
-    exam = client.post("/api/demo").json()
+    exam = seed_exam(client)
     client.post(f"/api/exams/{exam['id']}/run", json={})
     assert all(job["status"] == "failed" for job in wait_jobs(client, exam["id"]))
     assert all(student["score"] is None for student in client.get(f"/api/exams/{exam['id']}/students").json())
     assert client.get(f"/api/exams/{exam['id']}").json()["stats"]["scored"] == 0
 
 
-def test_legacy_scores_migrate_to_locks_and_old_review_state_is_removed(client):
+def test_legacy_scores_migrate_to_locks(client):
     exam = new_exam(client)
     student = upload(client, exam)
     student.update(score=45, status="scored", scored_at="2026-11-07T00:00:00Z")
@@ -380,7 +441,7 @@ def test_old_confirmation_flag_cannot_reenable_manual_gate(client):
 
 
 def test_zero_score_remains_locked_after_restart(client, monkeypatch):
-    async def zero_grade(self, text, exam, illegible=False):
+    async def zero_grade(self, text, exam, illegible=False, *, unreviewed_ocr=False):
         return parse_grade(grading_json(score=0), exam["max_score"])
     monkeypatch.setattr(ChatCompletionsProvider, "grade", zero_grade)
     exam = new_exam(client)
@@ -409,7 +470,7 @@ def test_database_forbids_overwriting_or_removing_final_scores(client, statement
     assert store.final_score(student["id"]) == original
 
 
-def test_migration_restores_historical_score_and_releases_pending_review(client):
+def test_migration_restores_historical_score_and_preserves_pending_review(client):
     exam = new_exam(client)
     scored = upload(client, exam)
     pending = upload(client, exam, number="002", name="李四")
@@ -421,5 +482,5 @@ def test_migration_restores_historical_score_and_releases_pending_review(client)
     assert migrated.get("exams", exam["id"])["require_review"] is False
     assert migrated.final_score(scored["id"])["score"] == 0
     assert migrated.get("students", scored["id"])["score_locked"] is True
-    assert migrated.get("students", pending["id"])["status"] == "ready"
+    assert migrated.get("students", pending["id"])["status"] == "review"
     assert migrated.final_score(pending["id"]) is None

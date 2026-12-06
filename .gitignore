@@ -1,9 +1,17 @@
+.idea/
+.codex/
 .venv/
 __pycache__/
 .pytest_cache/
 *.pyc
 .env
+.env.*
+!.env.example
 data/
+secrets.json
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
 frontend/node_modules/
 frontend/dist/
 frontend/test-results/
@@ -14,6 +22,7 @@ frontend/playwright-report/
 frontend/.cache/
 .build/
 release/
+/start-v1.1-test.bat
 *.exe
 *.spec
 .venv1/

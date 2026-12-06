@@ -20,7 +20,7 @@ from pydantic import BaseModel, Field
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from .jobs import ACTIVE, JobManager
-from .models import ExamInput, RunInput, SettingsInput, TextInput
+from .models import ExamInput, RunInput, ScoreReviewInput, SettingsInput, TextInput
 from .providers import ChatCompletionsProvider, ProviderError
 from .store import ScoreLockedError, Store, identifier, now, safe_name
 from .runtime import ASSET_ROOT, APP_ROOT
@@ -89,7 +89,7 @@ def create_app(data_dir: Path | None = None, access_token: str | None = None) ->
         finally:
             lock.release()
 
-    application = FastAPI(title="砚台 · AI 作文评阅", version="1.0.1", lifespan=lifespan)
+    application = FastAPI(title="砚台 · AI 作文评阅", version="1.1.0", lifespan=lifespan)
     application.add_middleware(BodyLimitMiddleware)
     application.add_middleware(TrustedHostMiddleware, allowed_hosts=os.getenv("APP_ALLOWED_HOSTS", "localhost,127.0.0.1,[::1],testserver").split(","))
 
@@ -129,9 +129,9 @@ def create_app(data_dir: Path | None = None, access_token: str | None = None) ->
             raise HTTPException(409, "该记录仍有任务运行，请等待完成或取消任务后修改")
 
     def exam_summary(exam: dict) -> dict:
-        students = store().list("students", exam["id"])
+        students = [store().score_view(student) for student in store().list("students", exam["id"])]
         scores = [student["score"] for student in students if student["score"] is not None]
-        return {**exam, "stats": {"total": len(students), "scored": len(scores), "active": sum(student["status"] in ACTIVE for student in students), "review": sum(student.get("remark") == "建议人工复核" for student in students), "failed": sum(student["status"] == "failed" for student in students), "average": round(sum(scores) / len(scores), 1) if scores else None}}
+        return {**exam, "stats": {"total": len(students), "scored": len(scores), "active": sum(student["status"] in ACTIVE for student in students), "review": sum(student.get("remark") == "建议人工复核" or student["status"] == "review" for student in students), "failed": sum(student["status"] == "failed" for student in students), "average": round(sum(scores) / len(scores), 1) if scores else None}}
 
     def add_exam(payload: ExamInput) -> dict:
         exam_id = identifier()
@@ -150,7 +150,7 @@ def create_app(data_dir: Path | None = None, access_token: str | None = None) ->
 
     @application.get("/api/health")
     async def health():
-        return {"status": "ok", "version": "1.0.1"}
+        return {"status": "ok", "version": "1.1.0"}
 
     @application.get("/api/auth")
     async def auth(request: Request):
@@ -185,16 +185,6 @@ def create_app(data_dir: Path | None = None, access_token: str | None = None) ->
     async def create_exam(payload: ExamInput):
         return exam_summary(add_exam(payload))
 
-    @application.post("/api/demo", status_code=201)
-    async def demo():
-        if store().settings()["mode"] != "demo":
-            raise HTTPException(409, "请切换到演示模式后创建示例")
-        exam = add_exam(ExamInput(title="高三语文 · 作文评阅示例", topic="阅读下面材料，根据要求写作。\n有人认为，成长在于寻找确定的答案；也有人认为，成长在于不断提出新的问题。对此你有怎样的思考？\n请自拟标题，明确立意，写一篇不少于800字的文章。", reference="可从独立思考、探索精神、知与行的关系等角度立意；合理的其他立意同样应被接受。"))
-        for index, name in enumerate(["林知远", "陈雨桐", "周明轩", "许书宁", "沈亦安", "苏晓禾"], start=1):
-            text = f"【演示样例，不代表真实考生作文】\n在追问中成长\n\n成长不是答案的堆积，而是思想不断向前的过程。面对世界，{name}笔下的青年选择以追问开启探索。\n\n确定的答案为我们提供立足之地，新的问题则使我们看见尚未抵达的远方。二者相互成就。读书时追问作者的处境，实践时检验已有的结论，都是让知识真正成为自己的途径。\n\n我们应带着问题出发，也应在行动中寻找答案。在求索与实干之间，让青春拥有自己的方向。"
-            add_student(exam, f"2026{index:04d}", name, [], text, "demo")
-        return exam_summary(exam)
-
     @application.get("/api/exams/{exam_id}")
     async def get_exam(exam_id: str):
         return exam_summary(require("exams", exam_id))
@@ -224,7 +214,21 @@ def create_app(data_dir: Path | None = None, access_token: str | None = None) ->
     @application.get("/api/exams/{exam_id}/students")
     async def students(exam_id: str):
         require("exams", exam_id)
-        return sorted(store().list("students", exam_id), key=lambda student: student["student_no"])
+        return [store().score_view(student) for student in sorted(store().list("students", exam_id), key=lambda student: student["student_no"])]
+
+    @application.post("/api/students/{student_id}/score-reviews", status_code=201)
+    async def review_score(student_id: str, payload: ScoreReviewInput):
+        student = require("students", student_id)
+        idle(student["exam_id"])
+        try:
+            store().review_score(student, payload)
+        except ScoreLockedError as error:
+            raise HTTPException(409, str(error)) from None
+        try:
+            store().archive_student(student)
+        except OSError:
+            pass
+        return store().score_view(student)
 
     @application.post("/api/exams/{exam_id}/students", status_code=201)
     async def upload_student(exam_id: str, name: str = Form(min_length=1, max_length=60), student_no: str = Form(min_length=1, max_length=60), files: list[UploadFile] = File()):
@@ -272,7 +276,9 @@ def create_app(data_dir: Path | None = None, access_token: str | None = None) ->
         if student["status"] in ACTIVE:
             raise HTTPException(409, "任务运行中，不能修改作文")
         source = student.get("text_source", "") if payload.text == student["text"] else "manual"
-        student.update(text=payload.text, reviewed=payload.reviewed, text_source=source, score=None, scored_at=None, error="", status="ready")
+        if source == "demo":
+            raise HTTPException(409, "旧版演示文本不可确认，请重新识别真实图片")
+        student.update(text=payload.text, reviewed=payload.reviewed, text_source=source, score=None, scored_at=None, error="", status="ready", review_reasons=[])
         store().save("students", student)
         store().archive_student(student)
         return student
@@ -312,6 +318,8 @@ def create_app(data_dir: Path | None = None, access_token: str | None = None) ->
     @application.post("/api/exams/{exam_id}/run", status_code=202)
     async def run(exam_id: str, payload: RunInput):
         exam = require("exams", exam_id)
+        if exam["max_score"] != 60:
+            raise HTTPException(409, "V1.1仅支持60分制，旧记录仅供查阅，请新建记录")
         if payload.action != "ocr" and not exam["topic"].strip():
             raise HTTPException(400, "请先填写并保存作文题目")
         candidates = store().list("students", exam_id)
@@ -334,6 +342,8 @@ def create_app(data_dir: Path | None = None, access_token: str | None = None) ->
                 reason = "尚未识别文本"
             elif payload.action == "ocr" and not student["images"]:
                 reason = "没有作文图片"
+            elif payload.action != "ocr" and student["status"] == "review":
+                reason = "请先打开作文详情，核对原图并确认文本"
             elif config["mode"] == "live" and payload.action != "ocr" and student.get("text_source") == "demo":
                 reason = "请先重新识别，演示文本不能用于正式评分"
             if reason:
@@ -366,13 +376,14 @@ def create_app(data_dir: Path | None = None, access_token: str | None = None) ->
     @application.get("/api/exams/{exam_id}/export.xlsx")
     def export_excel(exam_id: str):
         exam = require("exams", exam_id)
-        students = sorted(store().list("students", exam_id), key=lambda student: student["student_no"])
+        students = [store().score_view(student) for student in sorted(store().list("students", exam_id), key=lambda student: student["student_no"])]
         workbook = Workbook()
         sheet = workbook.active
         sheet.title = "作文成绩"
-        sheet.append(["编号", "姓名", "得分", "备注"])
+        sheet.append(["编号", "姓名", "得分", "备注", "成绩版本", "原始分", "复核人", "复核原因", "生效时间"])
         for student in students:
-            sheet.append([student["student_no"], student["name"], student["score"], student.get("remark") if student["score"] is not None else None])
+            latest = student["score_reviews"][-1] if student["score_reviews"] else {}
+            sheet.append([student["student_no"], student["name"], student["score"], student.get("remark") if student["score"] is not None else None, f"复核v{student['score_version']}" if student["score_version"] else "原始" if student["score"] is not None else None, student["original_score"], latest.get("actor"), latest.get("reason"), latest.get("effective_at")])
         sheet.auto_filter.ref = sheet.dimensions
         sheet.freeze_panes = "C2"
         for column, width in zip("ABCD", [20, 16, 12, 24]):
@@ -400,6 +411,8 @@ def create_app(data_dir: Path | None = None, access_token: str | None = None) ->
             raise HTTPException(409, "请等待材料识别结束后打包")
         buffer = tempfile.SpooledTemporaryFile(max_size=8 * 1024 * 1024)
         folder = store().resolve(exam["folder"])
+        for student in store().list("students", exam_id):
+            store().archive_student(student)
         with zipfile.ZipFile(buffer, "w", compression=zipfile.ZIP_DEFLATED) as archive_file:
             for path in folder.rglob("*"):
                 if path.is_file() and not path.name.endswith(".tmp"):
