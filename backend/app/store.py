@@ -76,6 +76,18 @@ class Store:
                 BEFORE UPDATE ON final_scores BEGIN
                     SELECT RAISE(ABORT, 'Final scores are immutable');
                 END;
+                CREATE TABLE IF NOT EXISTS score_reviews (
+                    id TEXT PRIMARY KEY, student_id TEXT NOT NULL REFERENCES students(id),
+                    version INTEGER NOT NULL, body TEXT NOT NULL, UNIQUE(student_id, version)
+                );
+                CREATE TRIGGER IF NOT EXISTS score_reviews_no_update
+                BEFORE UPDATE ON score_reviews BEGIN
+                    SELECT RAISE(ABORT, 'Score reviews are immutable');
+                END;
+                CREATE TRIGGER IF NOT EXISTS score_reviews_no_delete
+                BEFORE DELETE ON score_reviews BEGIN
+                    SELECT RAISE(ABORT, 'Score reviews are immutable');
+                END;
                 CREATE TRIGGER IF NOT EXISTS final_scores_no_delete
                 BEFORE DELETE ON final_scores BEGIN
                     SELECT RAISE(ABORT, 'Final scores are immutable');
@@ -119,8 +131,6 @@ class Store:
                     student["score_locked"] = True
                 else:
                     student["score_locked"] = False
-                    if student["status"] == "review":
-                        student["status"] = "ready"
                 self.write(connection, "students", student)
 
     def commit_score(self, student: dict, job: dict) -> None:
@@ -133,6 +143,31 @@ class Store:
             connection.execute("INSERT INTO final_scores VALUES (?, ?)", (student["id"], json.dumps(student, ensure_ascii=False)))
             self.write(connection, "students", student)
             self.write(connection, "jobs", job)
+
+    def reviews(self, student_id: str, connection=None) -> list[dict]:
+        if connection is None:
+            with self.connect() as reader:
+                return self.reviews(student_id, reader)
+        return [json.loads(row["body"]) for row in connection.execute("SELECT body FROM score_reviews WHERE student_id=? ORDER BY version", (student_id,))]
+
+    def score_view(self, student: dict) -> dict:
+        reviews = self.reviews(student["id"])
+        return {**student, "original_score": student["score"], "score": reviews[-1]["score"] if reviews else student["score"], "score_version": len(reviews), "score_reviews": reviews}
+
+    def review_score(self, student: dict, payload) -> dict:
+        with self.connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            final = self.final_score(student["id"], connection)
+            if not final:
+                raise ScoreLockedError("尚无原始成绩，不能复核改分")
+            if final["max_score"] != 60 or final.get("mode") == "demo":
+                raise ScoreLockedError("旧版非60分成绩或演示成绩仅供查阅，请新建记录")
+            reviews = self.reviews(student["id"], connection)
+            if payload.expected_version != len(reviews):
+                raise ScoreLockedError("成绩版本已变化，请关闭详情后重新打开再复核")
+            record = {**payload.model_dump(exclude={"expected_version"}), "id": identifier(), "student_id": student["id"], "version": len(reviews) + 1, "old_score": reviews[-1]["score"] if reviews else final["score"], "original_score": final["score"], "exam_revision": final["exam_revision"], "effective_at": now(), "source": "teacher_review"}
+            connection.execute("INSERT INTO score_reviews VALUES (?, ?, ?, ?)", (record["id"], student["id"], record["version"], json.dumps(record, ensure_ascii=False)))
+        return record
 
     @contextmanager
     def connect(self):
@@ -187,6 +222,7 @@ class Store:
         with self.connect() as connection:
             row = connection.execute("SELECT body FROM config WHERE id=1").fetchone()
         config = json.loads(row["body"]) if row else SettingsInput().model_dump(exclude={"grading": {"api_key", "clear_key"}, "ocr": {"api_key", "clear_key"}})
+        config["mode"] = "live"
         secret_path = self.root / "secrets.json"
         keys = json.loads(secret_path.read_text("utf-8")) if secret_path.exists() else {}
         for kind in ("grading", "ocr"):
@@ -229,3 +265,4 @@ class Store:
         atomic_json(folder / "student.json", student)
         atomic_text(folder / "essay.txt", student.get("text", ""))
         atomic_json(folder / "score.json", {key: student.get(key) for key in ("id", "student_no", "name", "score", "remark", "score_locked", "max_score", "status", "scored_at", "model", "mode", "exam_revision")})
+        atomic_json(folder / "effective_score.json", self.score_view(student))
